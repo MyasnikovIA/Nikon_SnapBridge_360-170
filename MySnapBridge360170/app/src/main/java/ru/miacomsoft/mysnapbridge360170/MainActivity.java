@@ -2,6 +2,9 @@ package ru.miacomsoft.mysnapbridge360170;
 
 import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.nfc.NdefMessage;
@@ -19,7 +22,9 @@ import android.util.Log;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -29,8 +34,12 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -45,11 +54,23 @@ public class MainActivity extends AppCompatActivity {
 
     private TextView statusView;
     private TextView logView;
+    private CheckBox debugToggle;
+    private Button debugCopy;
+    private TextView debugLogView;
+    private ScrollView debugScrollView;
     private Button scanButton;
     private PairingManager pairing;
     private final List<PairingManager.CameraDevice> cameras = new ArrayList<>();
     private ArrayAdapter<PairingManager.CameraDevice> listAdapter;
     private final StringBuilder logBuffer = new StringBuilder();
+    private final Object debugLock = new Object();
+    private final StringBuilder debugText = new StringBuilder();
+    private volatile boolean debugCapturing;
+    private Process debugProcess;
+    private Thread debugThread;
+    private int debugViewOffset;
+    private int debugCapturedLines;
+    private boolean suppressDebugToggle;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private int hostPollAttempts;
     private boolean waitingForHost;
@@ -80,6 +101,15 @@ public class MainActivity extends AppCompatActivity {
             statusView.setText("NFC: камера не найдена — проверьте режим сопряжения");
         }
     };
+    private final Runnable debugUiRefresh = new Runnable() {
+        @Override
+        public void run() {
+            flushDebugView();
+            if (debugCapturing) {
+                uiHandler.postDelayed(this, 300);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -94,6 +124,19 @@ public class MainActivity extends AppCompatActivity {
 
         statusView = findViewById(R.id.status);
         logView = findViewById(R.id.log);
+        debugToggle = findViewById(R.id.debugToggle);
+        debugCopy = findViewById(R.id.debugCopy);
+        debugLogView = findViewById(R.id.debugLog);
+        debugScrollView = findViewById(R.id.debugScroll);
+        debugToggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (suppressDebugToggle) return;
+            if (isChecked) {
+                startDebugCapture();
+            } else {
+                stopDebugCapture();
+            }
+        });
+        debugCopy.setOnClickListener(v -> copyDebugLog());
         scanButton = findViewById(R.id.btnScan);
         ListView listView = findViewById(R.id.cameraList);
 
@@ -564,6 +607,161 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void startDebugCapture() {
+        if (debugCapturing) return;
+        long startedAt = System.currentTimeMillis();
+        String logcatStart = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+                .format(new Date(startedAt));
+        String header = "=== DEBUG START "
+                + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+                .format(new Date(startedAt)) + " ===\n"
+                + "Device: " + Build.MANUFACTURER + " " + Build.MODEL
+                + ", Android " + Build.VERSION.RELEASE + "\n";
+        synchronized (debugLock) {
+            debugText.setLength(0);
+            debugText.append(header);
+            debugCapturedLines = 0;
+            debugProcess = null;
+        }
+        debugViewOffset = 0;
+        if (debugLogView != null) debugLogView.setText("");
+        if (debugCopy != null) debugCopy.setEnabled(false);
+        debugCapturing = true;
+        flushDebugView();
+        uiHandler.removeCallbacks(debugUiRefresh);
+        uiHandler.postDelayed(debugUiRefresh, 300);
+        debugThread = new Thread(() -> {
+            Process process = null;
+            try {
+                ProcessBuilder builder = new ProcessBuilder(
+                        "/system/bin/logcat", "-v", "time", "-T", logcatStart);
+                builder.redirectErrorStream(true);
+                process = builder.start();
+                synchronized (debugLock) {
+                    debugProcess = process;
+                }
+                if (!debugCapturing) {
+                    process.destroy();
+                    return;
+                }
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(process.getInputStream()))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (!debugCapturing) break;
+                        synchronized (debugLock) {
+                            debugText.append(line).append('\n');
+                            debugCapturedLines++;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (debugCapturing) {
+                    synchronized (debugLock) {
+                        debugText.append("logcat error: ").append(t).append('\n');
+                        debugCapturedLines++;
+                    }
+                }
+            } finally {
+                synchronized (debugLock) {
+                    debugProcess = null;
+                }
+                if (debugCapturing) {
+                    uiHandler.post(this::finishDebugCaptureUnexpectedly);
+                }
+            }
+        }, "snapbridge-logcat");
+        debugThread.setDaemon(true);
+        debugThread.start();
+    }
+
+    private void finishDebugCaptureUnexpectedly() {
+        if (!debugCapturing) return;
+        debugCapturing = false;
+        uiHandler.removeCallbacks(debugUiRefresh);
+        appendDebugFooter();
+        flushDebugView();
+        if (debugCopy != null) {
+            debugCopy.setEnabled(debugCapturedLines > 0);
+        }
+        if (debugToggle != null && debugToggle.isChecked()) {
+            suppressDebugToggle = true;
+            debugToggle.setChecked(false);
+            suppressDebugToggle = false;
+        }
+    }
+
+    private void stopDebugCapture() {
+        boolean wasCapturing = debugCapturing;
+        debugCapturing = false;
+        uiHandler.removeCallbacks(debugUiRefresh);
+        Process process;
+        synchronized (debugLock) {
+            process = debugProcess;
+            debugProcess = null;
+        }
+        if (process != null) process.destroy();
+        Thread thread = debugThread;
+        if (wasCapturing && thread != null && thread != Thread.currentThread()) {
+            try {
+                thread.join(400);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (wasCapturing) appendDebugFooter();
+        flushDebugView();
+        if (debugCopy != null) {
+            debugCopy.setEnabled(debugCapturedLines > 0);
+        }
+    }
+
+    private void appendDebugFooter() {
+        String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+                .format(new Date());
+        synchronized (debugLock) {
+            debugText.append("=== DEBUG STOP ").append(stamp).append(" ===\n");
+        }
+    }
+
+    private void flushDebugView() {
+        if (debugLogView == null) return;
+        String chunk;
+        synchronized (debugLock) {
+            if (debugViewOffset >= debugText.length()) return;
+            chunk = debugText.substring(debugViewOffset);
+            debugViewOffset = debugText.length();
+        }
+        debugLogView.append(chunk);
+        if (debugScrollView != null) {
+            debugScrollView.post(() -> debugScrollView.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    private void copyDebugLog() {
+        String text;
+        synchronized (debugLock) {
+            text = debugText.toString();
+        }
+        if (text.isEmpty()) {
+            Toast.makeText(this, "Лог отладки пуст", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            ClipboardManager clipboard =
+                    (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) {
+                Toast.makeText(this, "Буфер обмена недоступен", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("SnapBridge debug log", text));
+            Toast.makeText(this, "Лог отладки скопирован в буфер обмена",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "Ошибка копирования: " + t, Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void appendLog(String message) {
         if (logBuffer.length() > 20000) {
             logBuffer.delete(0, logBuffer.length() - 15000);
@@ -598,6 +796,11 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (debugCapturing) {
+            stopDebugCapture();
+        } else {
+            uiHandler.removeCallbacks(debugUiRefresh);
+        }
         uiHandler.removeCallbacksAndMessages(null);
         if (pairing != null) {
             pairing.shutdown();

@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.location.LocationManager;
 import android.nfc.NdefMessage;
 import android.nfc.NdefRecord;
 import android.nfc.NfcAdapter;
@@ -85,6 +86,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean autoConnectFallbackWifi;
     private boolean pendingReconnect;
     private boolean wifiPromptShowing;
+    private boolean locationPromptShowing;
     private final Runnable nfcScanTimeout = () -> {
         if (!autoConnectAfterNfc) return;
         autoConnectAfterNfc = false;
@@ -266,17 +268,56 @@ public class MainActivity extends AppCompatActivity {
             return new String[]{
                     Manifest.permission.BLUETOOTH_SCAN,
                     Manifest.permission.BLUETOOTH_CONNECT,
-                    Manifest.permission.NEARBY_WIFI_DEVICES
+                    Manifest.permission.NEARBY_WIFI_DEVICES,
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
             };
         }
         if (Build.VERSION.SDK_INT >= 31) {
             return new String[]{
                     Manifest.permission.BLUETOOTH_SCAN,
                     Manifest.permission.BLUETOOTH_CONNECT,
-                    Manifest.permission.ACCESS_FINE_LOCATION
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
             };
         }
-        return new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
+        return new String[]{
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+        };
+    }
+
+    private boolean ensureLocationEnabledForModernAndroid() {
+        if (Build.VERSION.SDK_INT < 29) return true;
+        LocationManager locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        if (locationManager == null) return true;
+        boolean enabled;
+        try {
+            enabled = locationManager.isLocationEnabled();
+        } catch (Throwable t) {
+            appendLog("Location state check failed: " + t);
+            return true;
+        }
+        if (enabled) return true;
+        appendLog("Location services are OFF; Wi-Fi scanning may be blocked");
+        statusView.setText("Включите геолокацию для поиска Wi-Fi камеры");
+        if (!locationPromptShowing) {
+            locationPromptShowing = true;
+            new AlertDialog.Builder(this)
+                    .setTitle("Геолокация выключена")
+                    .setMessage("На Android 10+ для поиска Wi-Fi сети камеры нужна геолокация. "
+                            + "Приложение не использует её для определения вашего местоположения.")
+                    .setPositiveButton("Открыть настройки", (dialog, which) -> {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+                        } catch (Throwable ignored) {
+                        }
+                    })
+                    .setNegativeButton("Отмена", null)
+                    .setOnDismissListener(dialog -> locationPromptShowing = false)
+                    .show();
+        }
+        return false;
     }
 
     private boolean ensureWifiEnabledForModernAndroid() {
@@ -329,6 +370,7 @@ public class MainActivity extends AppCompatActivity {
             requestPermissions(requiredPermissions(), REQ_PERMS);
             return;
         }
+        if (!ensureLocationEnabledForModernAndroid()) return;
         if (!ensureWifiEnabledForModernAndroid()) return;
         BluetoothAdapter adapter = pairing.getAdapter();
         if (adapter == null) {
@@ -609,6 +651,7 @@ public class MainActivity extends AppCompatActivity {
             requestPermissions(requiredPermissions(), REQ_PERMS);
             return;
         }
+        if (!ensureLocationEnabledForModernAndroid()) return;
         if (!ensureWifiEnabledForModernAndroid()) return;
         BluetoothAdapter adapter = pairing.getAdapter();
         if (savedName != null && !savedName.isEmpty() && adapter != null) {
@@ -641,6 +684,7 @@ public class MainActivity extends AppCompatActivity {
             statusView.setText("Камера не найдена. Включите камеру и повторите.");
             return;
         }
+        if (!ensureLocationEnabledForModernAndroid()) return;
         if (!ensureWifiEnabledForModernAndroid()) return;
         appendLog("Reconnect: Wi-Fi к сохранённой камере...");
         statusView.setText("Переподключение к сохранённой камере по Wi-Fi...");

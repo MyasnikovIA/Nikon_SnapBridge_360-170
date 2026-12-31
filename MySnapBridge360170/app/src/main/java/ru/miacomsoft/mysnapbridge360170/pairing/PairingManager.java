@@ -1,5 +1,8 @@
 package ru.miacomsoft.mysnapbridge360170.pairing;
 
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothGatt;
@@ -25,6 +28,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.location.LocationManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -114,6 +119,7 @@ public final class PairingManager {
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB");
 
     private final Context context;
+    private final Context uiContext;
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<String, CameraDevice> camerasByName = new LinkedHashMap<>();
@@ -133,6 +139,9 @@ public final class PairingManager {
     private BluetoothGattCharacteristic serverNameChar;
     private int powerWakeStage;
     private boolean powerSequenceFinished;
+    private boolean establishmentPreWifiPhase;
+    private boolean establishmentSentBeforeWifi;
+    private boolean expectBleDisconnect;
     private boolean featureClientService;
     private boolean clientNameAttempted;
     private boolean connecting;
@@ -172,6 +181,7 @@ public final class PairingManager {
 
     public PairingManager(Context context, Listener listener) {
         this.context = context.getApplicationContext();
+        this.uiContext = (context instanceof Activity) ? context : null;
         this.listener = listener;
         ensureAdapter();
     }
@@ -349,6 +359,9 @@ public final class PairingManager {
         bleAuthDone = false;
         pairingEnded = false;
         reconnectMode = false;
+        establishmentPreWifiPhase = false;
+        establishmentSentBeforeWifi = false;
+        expectBleDisconnect = false;
         bondCandidate = null;
         bondRequested = false;
         clientNonce = null;
@@ -447,6 +460,9 @@ public final class PairingManager {
         }
         pairingEnded = false;
         reconnectMode = true;
+        establishmentPreWifiPhase = false;
+        establishmentSentBeforeWifi = false;
+        expectBleDisconnect = false;
         reconnectHostAttempts = 0;
         bleAuthDone = false;
         cameraWifiSsid = ssid;
@@ -535,7 +551,13 @@ public final class PairingManager {
                     failAuth("discoverServices() returned false");
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED && !pairingEnded) {
-                failStage(bleAuthDone ? "Wi-Fi config" : "BLE auth", "GATT disconnected, status=" + status);
+                if (expectBleDisconnect) {
+                    expectBleDisconnect = false;
+                    log("GATT disconnected for Wi-Fi handoff");
+                } else {
+                    failStage(bleAuthDone ? "Wi-Fi config" : "BLE auth",
+                            "GATT disconnected, status=" + status);
+                }
             }
         }
 
@@ -608,6 +630,8 @@ public final class PairingManager {
                 handlePowerWrite(ch, status);
             } else if (CLIENT_NAME_CHAR.equals(ch.getUuid())) {
                 handleClientNameWrite(status);
+            } else if (ESTABLISH_CHAR.equals(ch.getUuid())) {
+                handleEstablishWrite(status);
             }
         }
 
@@ -1010,15 +1034,68 @@ public final class PairingManager {
                 .apply();
         log("Wi-Fi config: ssid=" + cameraWifiSsid + " passwordLength=" + cameraWifiPassword.length()
                 + " securityType=" + securityType + " secure=" + secure);
-        // Config reading finished. Stop the 30 s BLE/config guard before the
-        // Wi-Fi stage; on Android 10+ that stage includes a user-confirmation
-        // dialog and can take longer. Request the network on the main thread so
-        // the system dialog/callback is tied to the visible Activity.
+        // Config reading finished. The camera's Wi-Fi AP is started by writing
+        // CONNECTION_ESTABLISHMENT (2005), so send that first and disconnect
+        // BLE before asking Android to join the camera network.
         if (authTimeoutTask != null) {
             main.removeCallbacks(authTimeoutTask);
             authTimeoutTask = null;
         }
-        main.post(this::connectToCameraWifi);
+        main.post(this::startEstablishBeforeWifi);
+    }
+
+    private void startEstablishBeforeWifi() {
+        if (pairingEnded) return;
+        establishmentSentBeforeWifi = false;
+        establishmentPreWifiPhase = false;
+        if (gatt == null || establishChar == null) {
+            log("CONNECTION_ESTABLISHMENT not available before Wi-Fi; continuing");
+            main.postDelayed(this::connectToCameraWifi, 500);
+            return;
+        }
+        status("Запуск Wi-Fi камеры...");
+        main.postDelayed(() -> {
+            if (establishmentPreWifiPhase && !pairingEnded) {
+                establishmentPreWifiPhase = false;
+                log("CONNECTION_ESTABLISHMENT write callback timeout; continuing to Wi-Fi");
+                main.postDelayed(this::connectToCameraWifi, 500);
+            }
+        }, 5000);
+        establishmentPreWifiPhase = true;
+        try {
+            byte[] value = new byte[]{(byte) (secureWifiConfig ? 1 : 2)};
+            establishChar.setValue(value);
+            boolean written = gatt.writeCharacteristic(establishChar);
+            log("write CONNECTION_ESTABLISHMENT (start camera Wi-Fi AP) -> " + written);
+            if (!written) {
+                establishmentPreWifiPhase = false;
+                main.postDelayed(this::connectToCameraWifi, 500);
+            }
+        } catch (SecurityException e) {
+            establishmentPreWifiPhase = false;
+            log("CONNECTION_ESTABLISHMENT pre-Wi-Fi permission error: " + e);
+            main.postDelayed(this::connectToCameraWifi, 500);
+        }
+    }
+
+    private void handleEstablishWrite(int status) {
+        if (!establishmentPreWifiPhase) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                log("post-Wi-Fi CONNECTION_ESTABLISHMENT write failed, status=" + status);
+            }
+            return;
+        }
+        establishmentPreWifiPhase = false;
+        if (status == BluetoothGatt.GATT_SUCCESS) {
+            establishmentSentBeforeWifi = true;
+            expectBleDisconnect = true;
+            log("camera Wi-Fi AP wake command accepted; disconnecting BLE");
+            cleanupGatt();
+            main.postDelayed(this::connectToCameraWifi, 1000);
+        } else {
+            log("pre-Wi-Fi CONNECTION_ESTABLISHMENT write failed, status=" + status);
+            main.postDelayed(this::connectToCameraWifi, 500);
+        }
     }
 
     private void retryConfigRead(String why) {
@@ -1150,8 +1227,48 @@ public final class PairingManager {
                 log("Wi-Fi state check failed: " + t);
             }
         }
+        boolean locationEnabled = false;
+        try {
+            LocationManager locationManager = (LocationManager) context
+                    .getSystemService(Context.LOCATION_SERVICE);
+            locationEnabled = locationManager != null && locationManager.isLocationEnabled();
+        } catch (Throwable t) {
+            log("modern location state check failed: " + t);
+        }
+        log("modern permission state: fineLocation="
+                + hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                + " coarseLocation=" + hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                + " nearbyWifi=" + (Build.VERSION.SDK_INT >= 33
+                ? hasPermission(Manifest.permission.NEARBY_WIFI_DEVICES) : "n/a")
+                + " locationEnabled=" + locationEnabled);
         releaseCameraNetwork();
         usingModernWifi = true;
+        showModernWifiConfirmation();
+    }
+
+    private void showModernWifiConfirmation() {
+        if (pairingEnded) return;
+        if (uiContext instanceof Activity
+                && !((Activity) uiContext).isFinishing()
+                && !((Activity) uiContext).isDestroyed()) {
+            new AlertDialog.Builder(uiContext)
+                    .setTitle("Wi-Fi камеры")
+                    .setMessage("Сейчас Android покажет системное окно подключения к сети "
+                            + cameraWifiSsid + ". Нажмите «Подключить» или «Разрешить».\n\n"
+                            + "Не сворачивайте приложение до завершения подключения.")
+                    .setPositiveButton("Продолжить", (dialog, which) -> startModernWifiRequest())
+                    .setNegativeButton("Отмена", (dialog, which) ->
+                            failStage("Wi-Fi", "user cancelled Wi-Fi approval"))
+                    .setOnCancelListener(dialog ->
+                            failStage("Wi-Fi", "user cancelled Wi-Fi approval"))
+                    .show();
+            return;
+        }
+        startModernWifiRequest();
+    }
+
+    private void startModernWifiRequest() {
+        if (pairingEnded) return;
         try {
             WifiNetworkSpecifier.Builder builder = new WifiNetworkSpecifier.Builder()
                     .setSsid(cameraWifiSsid);
@@ -1202,6 +1319,14 @@ public final class PairingManager {
             failStage("Wi-Fi", "requestNetwork permission error: " + e);
         } catch (IllegalArgumentException e) {
             failStage("Wi-Fi", "invalid Wi-Fi specifier: " + e);
+        }
+    }
+
+    private boolean hasPermission(String permission) {
+        try {
+            return context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -1307,6 +1432,11 @@ public final class PairingManager {
         if (reconnectMode) {
             status("Camera Wi-Fi connected, waiting for IP...");
             waitForReconnectHost();
+            return;
+        }
+        if (establishmentSentBeforeWifi) {
+            status("Wi-Fi connected; camera Wi-Fi already established.");
+            main.postDelayed(this::finishWifiPairing, 300);
             return;
         }
         status("Wi-Fi connected. Notifying camera...");

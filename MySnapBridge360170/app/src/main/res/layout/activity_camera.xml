@@ -74,14 +74,14 @@
         android:orientation="vertical"
         android:visibility="gone">
 
-        <ImageView
+        <android.webkit.WebView
             android:id="@+id/livePreview"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
             android:background="#000000"
-            android:contentDescription="Предпросмотр с камеры"
-            android:scaleType="fitCenter" />
+            android:contentDescription="Панорамный предпросмотр с камеры"
+            android:scrollbars="none" />
 
         <LinearLayout
             android:layout_width="match_parent"

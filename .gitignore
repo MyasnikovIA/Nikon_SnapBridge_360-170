@@ -1,5 +1,6 @@
 *.iml
 .gradle
+/Pano360.git
 /local.properties
 MySnapBridge360170/.idea
 /.idea/caches

@@ -21,11 +21,17 @@ import android.provider.MediaStore;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.InputType;
+import android.util.Base64;
 import android.util.Log;
 import android.util.LruCache;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.ConsoleMessage;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.webkit.MimeTypeMap;
 import android.widget.BaseAdapter;
 import android.widget.Button;
@@ -115,7 +121,8 @@ public class CameraActivity extends AppCompatActivity {
     private PtpClient session;
     private String host;
     private LinearLayout capturePanel;
-    private ImageView livePreview;
+    private WebView livePreview;
+    private volatile boolean livePanoPageReady;
     private Button btnPhoto;
     private Button btnVideo;
     private Button btnLive;
@@ -177,6 +184,9 @@ public class CameraActivity extends AppCompatActivity {
 
         capturePanel = findViewById(R.id.capturePanel);
         livePreview = findViewById(R.id.livePreview);
+        if (livePreview != null) {
+            initLivePreviewView();
+        }
         btnPhoto = findViewById(R.id.btnPhoto);
         btnVideo = findViewById(R.id.btnVideo);
         btnLive = findViewById(R.id.btnLive);
@@ -1992,6 +2002,59 @@ public class CameraActivity extends AppCompatActivity {
 
     // ------------------------------------------------------------------ capture
 
+    private void initLivePreviewView() {
+        WebSettings settings = livePreview.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(true);
+        settings.setAllowContentAccess(true);
+        settings.setSupportZoom(false);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+        livePreview.setBackgroundColor(0xFF000000);
+        livePreview.setVerticalScrollBarEnabled(false);
+        livePreview.setHorizontalScrollBarEnabled(false);
+        livePreview.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        livePreview.setLongClickable(false);
+        livePreview.setOnLongClickListener(v -> true);
+        livePreview.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
+                Log.d("MySnapBridge", "Pannellum live: " + consoleMessage.message());
+                return true;
+            }
+        });
+        livePreview.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                livePanoPageReady = true;
+                Log.d("MySnapBridge", "Pannellum live page ready");
+            }
+        });
+        livePanoPageReady = false;
+        livePreview.loadUrl("file:///android_asset/pannellum/live_preview.html");
+    }
+
+    private void sendLiveFrame(byte[] jpeg, long generation) {
+        if (jpeg == null || jpeg.length == 0) return;
+        final String dataUrl = "data:image/jpeg;base64,"
+                + Base64.encodeToString(jpeg, Base64.NO_WRAP);
+        main.post(() -> {
+            if (livePreview == null || !livePanoPageReady) return;
+            if (!captureActive || !previewActive || generation != previewGeneration) return;
+            livePreview.evaluateJavascript(
+                    "window.setLiveFrame('" + dataUrl + "');", null);
+        });
+    }
+
+    private void setLivePreviewActive(boolean active) {
+        main.post(() -> {
+            if (livePreview == null || !livePanoPageReady) return;
+            livePreview.evaluateJavascript(
+                    "window.setLiveActive(" + (active ? "true" : "false") + ");", null);
+        });
+    }
+
     private void enterCaptureMode() {
         if (captureActive) return;
         if (!connected) {
@@ -2005,7 +2068,7 @@ public class CameraActivity extends AppCompatActivity {
         captureBusy = false;
         recording = false;
         recordingStartedAt = 0;
-        livePreview.setImageDrawable(null);
+        setLivePreviewActive(false);
         updateCaptureUi();
         statusView.setText("Съёмка: подготовка камеры...");
         hintView.setText("Предпросмотр и удалённая съёмка по PTP");
@@ -2286,12 +2349,13 @@ public class CameraActivity extends AppCompatActivity {
     private void stopPreviewThread() {
         previewGeneration++;
         previewActive = false;
-        livePreview.setImageDrawable(null);
+        setLivePreviewActive(false);
     }
 
     private void startPreviewThread() {
         final long generation = ++previewGeneration;
         previewActive = true;
+        setLivePreviewActive(true);
         Thread thread = new Thread(() -> {
             int errors = 0;
             while (captureActive && previewActive && generation == previewGeneration) {
@@ -2328,16 +2392,9 @@ public class CameraActivity extends AppCompatActivity {
                     }
                     continue;
                 }
-                final Bitmap frame = decodePreviewFrame(jpeg);
-                if (frame != null) {
-                    main.post(() -> {
-                        if (captureActive && previewActive && generation == previewGeneration) {
-                            livePreview.setImageBitmap(frame);
-                        }
-                    });
-                }
+                sendLiveFrame(jpeg, generation);
                 try {
-                    Thread.sleep(120);
+                    Thread.sleep(150);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
@@ -2346,27 +2403,6 @@ public class CameraActivity extends AppCompatActivity {
         }, "snapbridge-preview");
         thread.setDaemon(true);
         thread.start();
-    }
-
-    private static Bitmap decodePreviewFrame(byte[] jpeg) {
-        try {
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bounds);
-            int sample = 1;
-            while (bounds.outWidth > 0 && bounds.outWidth / sample > 960) {
-                sample *= 2;
-            }
-            while (bounds.outHeight > 0 && bounds.outHeight / sample > 960) {
-                sample *= 2;
-            }
-            BitmapFactory.Options options = new BitmapFactory.Options();
-            options.inSampleSize = sample;
-            return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
-        } catch (Throwable t) {
-            Log.d("MySnapBridge", "decode live view: " + t);
-            return null;
-        }
     }
 
     private Set<String> findSavedFileNames() {
@@ -3099,5 +3135,12 @@ public class CameraActivity extends AppCompatActivity {
             });
         }
         executor.shutdown();
+        livePanoPageReady = false;
+        if (livePreview != null) {
+            livePreview.stopLoading();
+            livePreview.loadUrl("about:blank");
+            livePreview.destroy();
+            livePreview = null;
+        }
     }
 }

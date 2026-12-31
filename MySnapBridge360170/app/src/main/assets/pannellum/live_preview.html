@@ -56,11 +56,21 @@
             }
             canvas.getContext('2d').drawImage(img, 0, 0);
             if (!viewer) {
+                // KeyMission live view is a 360° horizontal strip (896x248 on
+                // the tested camera), not a full 2:1 equirectangular frame.
+                // Tell Pannellum the real vertical extent so the top and
+                // bottom are not stretched to the poles.
+                var liveHaov = 360;
+                var liveVaov = Math.min(180,
+                        liveHaov * canvas.height / canvas.width);
                 viewer = pannellum.viewer('panorama', {
                     type: 'equirectangular',
                     dynamic: true,
                     dynamicUpdate: true,
                     panorama: canvas,
+                    haov: liveHaov,
+                    vaov: liveVaov,
+                    vOffset: 0,
                     autoLoad: true,
                     showControls: true,
                     showFullscreenCtrl: false,
@@ -74,7 +84,8 @@
                     backgroundColor: [0, 0, 0]
                 });
                 viewer.setUpdate(true);
-                console.log('PANNELLUM_LIVE_READY ' + canvas.width + 'x' + canvas.height);
+                console.log('PANNELLUM_LIVE_READY ' + canvas.width + 'x' + canvas.height
+                        + ' vaov=' + liveVaov.toFixed(2));
             }
             frameCount++;
             if (frameCount === 1 || frameCount % 30 === 0) {

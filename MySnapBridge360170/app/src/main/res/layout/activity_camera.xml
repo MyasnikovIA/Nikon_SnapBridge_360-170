@@ -54,6 +54,19 @@
             android:text="Съёмка" />
 
         <Button
+            android:id="@+id/btnSelect"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:minWidth="0dp"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp"
+            android:singleLine="true"
+            android:textSize="12sp"
+            android:text="Выбрать"
+            android:visibility="gone" />
+
+        <Button
             android:id="@+id/btnRefresh"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
@@ -131,6 +144,50 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1" />
+
+    <LinearLayout
+        android:id="@+id/selectionBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/btnSelectAll"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:minWidth="0dp"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp"
+            android:singleLine="true"
+            android:textSize="12sp"
+            android:text="Все" />
+
+        <Button
+            android:id="@+id/btnSelectDelete"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="2"
+            android:minWidth="0dp"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp"
+            android:singleLine="true"
+            android:textSize="12sp"
+            android:text="Удалить (0)" />
+
+        <Button
+            android:id="@+id/btnSelectCancel"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:minWidth="0dp"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp"
+            android:singleLine="true"
+            android:textSize="12sp"
+            android:text="Отмена" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/cameraHint"

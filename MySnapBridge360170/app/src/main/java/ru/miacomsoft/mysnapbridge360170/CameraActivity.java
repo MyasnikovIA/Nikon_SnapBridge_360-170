@@ -35,6 +35,7 @@ import android.webkit.WebViewClient;
 import android.webkit.MimeTypeMap;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.ImageButton;
@@ -98,6 +99,7 @@ public class CameraActivity extends AppCompatActivity {
     private final Set<Integer> unsupportedSettings = new HashSet<>();
     private final Map<Integer, DownloadState> downloadStates = new HashMap<>();
     private final Set<String> savedFileNames = new HashSet<>();
+    private final Set<Integer> selectedHandles = new HashSet<>();
     private final Map<String, SavedFileRef> savedFileRefs = new HashMap<>();
     private final LruCache<String, Bitmap> thumbCache = new LruCache<>(32);
     private final Set<String> thumbLoading = new HashSet<>();
@@ -126,6 +128,12 @@ public class CameraActivity extends AppCompatActivity {
     private Button btnPhoto;
     private Button btnVideo;
     private Button btnLive;
+    private Button btnSelect;
+    private Button btnSelectAll;
+    private Button btnSelectDelete;
+    private Button btnSelectCancel;
+    private LinearLayout selectionBar;
+    private boolean selectionMode;
     private boolean filesMode = true;
     private boolean filesLoaded;
     private boolean settingsLoaded;
@@ -164,6 +172,12 @@ public class CameraActivity extends AppCompatActivity {
         listView.setOnItemClickListener((parent, view, position, id) -> {
             if (position < 0 || position >= rows.size()) return;
             Row row = rows.get(position);
+            if (selectionMode) {
+                if (row.payload instanceof PtpClient.PtpObject) {
+                    toggleSelection(((PtpClient.PtpObject) row.payload).handle);
+                }
+                return;
+            }
             if (filesMode) {
                 if (row.payload instanceof PtpClient.PtpObject) {
                     onFileClicked((PtpClient.PtpObject) row.payload);
@@ -176,7 +190,11 @@ public class CameraActivity extends AppCompatActivity {
             if (!filesMode || position < 0 || position >= rows.size()) return false;
             Row row = rows.get(position);
             if (row.payload instanceof PtpClient.PtpObject) {
-                confirmDeleteFile((PtpClient.PtpObject) row.payload);
+                if (selectionMode) {
+                    toggleSelection(((PtpClient.PtpObject) row.payload).handle);
+                } else {
+                    enterSelectionMode(position);
+                }
                 return true;
             }
             return false;
@@ -190,16 +208,33 @@ public class CameraActivity extends AppCompatActivity {
         btnPhoto = findViewById(R.id.btnPhoto);
         btnVideo = findViewById(R.id.btnVideo);
         btnLive = findViewById(R.id.btnLive);
+        btnSelect = findViewById(R.id.btnSelect);
+        selectionBar = findViewById(R.id.selectionBar);
+        btnSelectAll = findViewById(R.id.btnSelectAll);
+        btnSelectDelete = findViewById(R.id.btnSelectDelete);
+        btnSelectCancel = findViewById(R.id.btnSelectCancel);
+        btnSelect.setOnClickListener(v -> {
+            if (selectionMode) {
+                exitSelectionMode();
+            } else {
+                enterSelectionMode(-1);
+            }
+        });
+        btnSelectAll.setOnClickListener(v -> toggleSelectAll());
+        btnSelectDelete.setOnClickListener(v -> confirmDeleteSelected());
+        btnSelectCancel.setOnClickListener(v -> exitSelectionMode());
 
         Button filesButton = findViewById(R.id.btnFiles);
         Button settingsButton = findViewById(R.id.btnSettings);
         filesButton.setOnClickListener(v -> {
+            if (selectionMode) exitSelectionMode();
             if (captureActive) leaveCaptureMode();
             filesMode = true;
             renderMode();
             if (connected) loadFiles();
         });
         settingsButton.setOnClickListener(v -> {
+            if (selectionMode) exitSelectionMode();
             if (captureActive) leaveCaptureMode();
             filesMode = false;
             if (!settingsLoaded && connected) {
@@ -207,7 +242,10 @@ public class CameraActivity extends AppCompatActivity {
             }
             renderMode();
         });
-        findViewById(R.id.btnCapture).setOnClickListener(v -> enterCaptureMode());
+        findViewById(R.id.btnCapture).setOnClickListener(v -> {
+            if (selectionMode) exitSelectionMode();
+            enterCaptureMode();
+        });
         btnPhoto.setOnClickListener(v -> takePhoto());
         btnVideo.setOnClickListener(v -> toggleVideo());
         btnLive.setOnClickListener(v -> toggleLivePreview());
@@ -335,6 +373,13 @@ public class CameraActivity extends AppCompatActivity {
 
     private void renderFilesRows() {
         rows.clear();
+        if (selectionMode) {
+            Set<Integer> present = new HashSet<>();
+            for (PtpClient.PtpObject file : files) {
+                present.add(file.handle);
+            }
+            selectedHandles.retainAll(present);
+        }
         for (PtpClient.PtpObject file : files) {
             Row row = new Row();
             row.title = file.name;
@@ -344,6 +389,169 @@ public class CameraActivity extends AppCompatActivity {
             rows.add(row);
         }
         adapter.notifyDataSetChanged();
+        updateSelectionUi();
+    }
+
+    private void enterSelectionMode(int position) {
+        if (!filesMode || captureActive) return;
+        if (files.isEmpty()) {
+            statusView.setText("Нет файлов для выбора");
+            return;
+        }
+        selectionMode = true;
+        selectedHandles.clear();
+        if (position >= 0 && position < rows.size()) {
+            Row row = rows.get(position);
+            if (row.payload instanceof PtpClient.PtpObject) {
+                selectedHandles.add(((PtpClient.PtpObject) row.payload).handle);
+            }
+        }
+        updateSelectionUi();
+        adapter.notifyDataSetChanged();
+        statusView.setText("Выберите файлы и нажмите «Удалить»");
+    }
+
+    private void exitSelectionMode() {
+        if (!selectionMode && selectedHandles.isEmpty()) {
+            updateSelectionUi();
+            return;
+        }
+        selectionMode = false;
+        selectedHandles.clear();
+        updateSelectionUi();
+        adapter.notifyDataSetChanged();
+    }
+
+    private void toggleSelection(int handle) {
+        if (!selectionMode) return;
+        if (!selectedHandles.remove(handle)) {
+            selectedHandles.add(handle);
+        }
+        updateSelectionUi();
+        adapter.notifyDataSetChanged();
+    }
+
+    private void toggleSelectAll() {
+        if (!selectionMode) return;
+        Set<Integer> all = new HashSet<>();
+        for (PtpClient.PtpObject file : files) {
+            all.add(file.handle);
+        }
+        if (!all.isEmpty() && selectedHandles.containsAll(all)) {
+            selectedHandles.clear();
+        } else {
+            selectedHandles.clear();
+            selectedHandles.addAll(all);
+        }
+        updateSelectionUi();
+        adapter.notifyDataSetChanged();
+    }
+
+    private void updateSelectionUi() {
+        if (btnSelect == null || selectionBar == null) return;
+        boolean showSelect = filesMode && !captureActive;
+        btnSelect.setVisibility(showSelect ? View.VISIBLE : View.GONE);
+        btnSelect.setText(selectionMode ? "Готово" : "Выбрать");
+        btnSelect.setEnabled(selectionMode || !files.isEmpty());
+        selectionBar.setVisibility(selectionMode && showSelect ? View.VISIBLE : View.GONE);
+        if (!selectionMode || !showSelect) return;
+        boolean allSelected = !files.isEmpty();
+        for (PtpClient.PtpObject file : files) {
+            if (!selectedHandles.contains(file.handle)) {
+                allSelected = false;
+                break;
+            }
+        }
+        btnSelectAll.setText(allSelected ? "Снять" : "Все");
+        btnSelectAll.setEnabled(!files.isEmpty());
+        btnSelectDelete.setText("Удалить (" + selectedHandles.size() + ")");
+        btnSelectDelete.setEnabled(!selectedHandles.isEmpty());
+    }
+
+    private void confirmDeleteSelected() {
+        if (!selectionMode) return;
+        final List<PtpClient.PtpObject> targets = new ArrayList<>();
+        for (PtpClient.PtpObject file : files) {
+            if (selectedHandles.contains(file.handle)) {
+                targets.add(file);
+            }
+        }
+        if (targets.isEmpty()) return;
+        if (formattingCard) {
+            statusView.setText("Идёт форматирование карты памяти...");
+            return;
+        }
+        for (PtpClient.PtpObject file : targets) {
+            DownloadState state = downloadStates.get(file.handle);
+            if (state != null && (state.state == DL_QUEUED || state.state == DL_DOWNLOADING)) {
+                statusView.setText("Некоторые выбранные файлы ещё скачиваются; дождитесь завершения");
+                return;
+            }
+        }
+        boolean canCamera = connected;
+        boolean canDevice = false;
+        for (PtpClient.PtpObject file : targets) {
+            if (hasLocalCopy(file)) {
+                canDevice = true;
+                break;
+            }
+        }
+        if (!canCamera && !canDevice) {
+            statusView.setText("Нет доступных копий для удаления");
+            return;
+        }
+        List<String> labels = new ArrayList<>();
+        List<Integer> actions = new ArrayList<>();
+        if (canCamera) {
+            labels.add("Удалить с карты камеры");
+            actions.add(DELETE_CAMERA);
+        }
+        if (canDevice) {
+            labels.add("Удалить с устройства Android");
+            actions.add(DELETE_DEVICE);
+        }
+        if (canCamera && canDevice) {
+            labels.add("Удалить с карты и с устройства Android");
+            actions.add(DELETE_BOTH);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить выбранные файлы (" + targets.size() + ")")
+                .setItems(labels.toArray(new String[0]), (dialog, which) ->
+                        confirmDeleteFiles(targets, actions.get(which)))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void confirmDeleteFiles(List<PtpClient.PtpObject> targets, int action) {
+        String target;
+        if (action == DELETE_CAMERA) target = "с карты памяти камеры";
+        else if (action == DELETE_DEVICE) target = "с устройства Android";
+        else target = "с карты памяти камеры и с устройства Android";
+        new AlertDialog.Builder(this)
+                .setTitle("Подтвердите удаление")
+                .setMessage("Будет удалено файлов: " + targets.size() + ", " + target
+                        + ".\n\nЭто действие нельзя отменить.")
+                .setPositiveButton("Удалить", (dialog, which) ->
+                        performDeleteFiles(targets, action))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void performDeleteFiles(List<PtpClient.PtpObject> targets, int action) {
+        if ((action == DELETE_CAMERA || action == DELETE_BOTH) && !connected) {
+            statusView.setText("PTP не подключён");
+            return;
+        }
+        exitSelectionMode();
+        for (PtpClient.PtpObject file : targets) {
+            if (action == DELETE_DEVICE) {
+                if (hasLocalCopy(file)) {
+                    deleteLocalFile(file, chooseFileName(file));
+                }
+            } else {
+                deleteCameraFile(file, action == DELETE_BOTH);
+            }
+        }
     }
 
     private void onFileClicked(PtpClient.PtpObject file) {
@@ -353,6 +561,32 @@ public class CameraActivity extends AppCompatActivity {
         if (state != null && state.state == DL_SAVED && isImageName(file.name)) {
             SavedFileRef ref = savedFileRefs.get(fileName);
             if (ref != null) {
+                ArrayList<String> names = new ArrayList<>();
+                ArrayList<String> paths = new ArrayList<>();
+                ArrayList<String> uris = new ArrayList<>();
+                int current = -1;
+                for (PtpClient.PtpObject candidate : files) {
+                    DownloadState candidateState = downloadStates.get(candidate.handle);
+                    if (candidateState == null || candidateState.state != DL_SAVED
+                            || !isImageName(candidate.name)) {
+                        continue;
+                    }
+                    String candidateName = chooseFileName(candidate);
+                    SavedFileRef candidateRef = savedFileRefs.get(candidateName);
+                    if (candidateRef == null) continue;
+                    if (candidate.handle == file.handle) {
+                        current = names.size();
+                    }
+                    names.add(candidate.name);
+                    paths.add(candidateRef.file != null
+                            ? candidateRef.file.getAbsolutePath() : null);
+                    uris.add(candidateRef.uri != null
+                            ? candidateRef.uri.toString() : null);
+                }
+                if (current >= 0 && !names.isEmpty()) {
+                    PanoViewerActivity.start(this, names, paths, uris, current);
+                    return;
+                }
                 PanoViewerActivity.start(this, file.name, ref.file, ref.uri);
                 return;
             }
@@ -1678,6 +1912,7 @@ public class CameraActivity extends AppCompatActivity {
     }
 
     private void renderMode() {
+        updateSelectionUi();
         if (captureActive) {
             updateCaptureUi();
             return;
@@ -2160,6 +2395,7 @@ public class CameraActivity extends AppCompatActivity {
 
     private void updateCaptureUi() {
         if (capturePanel == null) return;
+        updateSelectionUi();
         if (!captureActive) {
             capturePanel.setVisibility(View.GONE);
             listView.setVisibility(View.VISIBLE);
@@ -2965,6 +3201,7 @@ public class CameraActivity extends AppCompatActivity {
             ((TextView) view.findViewById(R.id.rowTitle)).setText(row.title);
             ((TextView) view.findViewById(R.id.rowSubtitle)).setText(row.subtitle);
             Button download = view.findViewById(R.id.rowDownload);
+            CheckBox select = view.findViewById(R.id.rowSelect);
             ImageView thumb = view.findViewById(R.id.rowThumb);
             ImageButton delete = view.findViewById(R.id.rowDelete);
             TextView stateLine = view.findViewById(R.id.rowState);
@@ -2974,13 +3211,24 @@ public class CameraActivity extends AppCompatActivity {
                 DownloadState state = downloadStates.get(file.handle);
                 int downloadState = state == null ? DL_NONE : state.state;
                 int progress = state == null ? 0 : state.progress;
-                download.setVisibility(View.VISIBLE);
                 stateLine.setVisibility(View.VISIBLE);
                 progressBar.setVisibility(View.VISIBLE);
-                download.setOnClickListener(v -> enqueueDownload(file));
-                download.setEnabled(downloadState != DL_QUEUED && downloadState != DL_DOWNLOADING);
-                delete.setVisibility(View.VISIBLE);
-                delete.setOnClickListener(v -> confirmDeleteFile(file));
+                if (selectionMode) {
+                    select.setVisibility(View.VISIBLE);
+                    select.setChecked(selectedHandles.contains(file.handle));
+                    download.setVisibility(View.GONE);
+                    download.setOnClickListener(null);
+                    delete.setVisibility(View.GONE);
+                    delete.setOnClickListener(null);
+                } else {
+                    select.setVisibility(View.GONE);
+                    download.setVisibility(View.VISIBLE);
+                    download.setOnClickListener(v -> enqueueDownload(file));
+                    download.setEnabled(downloadState != DL_QUEUED
+                            && downloadState != DL_DOWNLOADING);
+                    delete.setVisibility(View.VISIBLE);
+                    delete.setOnClickListener(v -> confirmDeleteFile(file));
+                }
                 String fileName = chooseFileName(file);
                 if (downloadState == DL_SAVED && isImageName(file.name)) {
                     SavedFileRef ref = savedFileRefs.get(fileName);
@@ -3017,6 +3265,7 @@ public class CameraActivity extends AppCompatActivity {
                 stateLine.setTextColor(color);
                 progressBar.setProgress(Math.max(0, Math.min(100, progress)));
             } else {
+                select.setVisibility(View.GONE);
                 download.setVisibility(View.GONE);
                 thumb.setVisibility(View.GONE);
                 thumb.setTag(null);
@@ -3091,6 +3340,15 @@ public class CameraActivity extends AppCompatActivity {
             if (mime != null) return mime;
         }
         return "application/octet-stream";
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (selectionMode) {
+            exitSelectionMode();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override

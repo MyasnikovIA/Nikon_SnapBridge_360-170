@@ -69,7 +69,7 @@ public class MainActivity extends AppCompatActivity {
     private Process debugProcess;
     private Thread debugThread;
     private int debugViewOffset;
-    private int debugCapturedLines;
+    private volatile int debugCapturedLines;
     private boolean suppressDebugToggle;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private int hostPollAttempts;

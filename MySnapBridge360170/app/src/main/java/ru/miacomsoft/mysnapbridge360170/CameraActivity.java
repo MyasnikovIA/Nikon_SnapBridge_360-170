@@ -1,6 +1,7 @@
 package ru.miacomsoft.mysnapbridge360170;
 
 import android.Manifest;
+import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -21,6 +22,7 @@ import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.Log;
+import android.util.LruCache;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -29,6 +31,7 @@ import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
@@ -45,6 +48,7 @@ import androidx.core.view.WindowInsetsCompat;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
@@ -54,6 +58,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -73,6 +78,9 @@ public class CameraActivity extends AppCompatActivity {
     private static final int DL_DOWNLOADING = 2;
     private static final int DL_SAVED = 3;
     private static final int DL_ERROR = 4;
+    private static final int DELETE_CAMERA = 1;
+    private static final int DELETE_DEVICE = 2;
+    private static final int DELETE_BOTH = 3;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -84,6 +92,9 @@ public class CameraActivity extends AppCompatActivity {
     private final Set<Integer> unsupportedSettings = new HashSet<>();
     private final Map<Integer, DownloadState> downloadStates = new HashMap<>();
     private final Set<String> savedFileNames = new HashSet<>();
+    private final Map<String, SavedFileRef> savedFileRefs = new HashMap<>();
+    private final LruCache<String, Bitmap> thumbCache = new LruCache<>(32);
+    private final Set<String> thumbLoading = new HashSet<>();
     private final Map<Integer, PtpClient.DeviceProperty> propertyDescriptors = new ConcurrentHashMap<>();
     private final List<SettingSpec> dynamicSettingSpecs = new ArrayList<>();
     private final Object downloadLock = new Object();
@@ -154,6 +165,15 @@ public class CameraActivity extends AppCompatActivity {
                 onSettingClicked((SettingSpec) row.payload);
             }
         });
+        listView.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (!filesMode || position < 0 || position >= rows.size()) return false;
+            Row row = rows.get(position);
+            if (row.payload instanceof PtpClient.PtpObject) {
+                confirmDeleteFile((PtpClient.PtpObject) row.payload);
+                return true;
+            }
+            return false;
+        });
 
         capturePanel = findViewById(R.id.capturePanel);
         livePreview = findViewById(R.id.livePreview);
@@ -198,6 +218,11 @@ public class CameraActivity extends AppCompatActivity {
         });
 
         buildSettingSpecs();
+        // DEMO-LOCAL-TEST: temporary entry point for UI verification without PTP.
+        if (getIntent().getBooleanExtra("demo_local", false)) {
+            loadDemoLocalFiles();
+            return;
+        }
         host = getIntent().getStringExtra(EXTRA_HOST);
         if (host == null || host.trim().isEmpty()) {
             statusView.setText("Нет адреса камеры. Сопрягите камеру снова.");
@@ -268,14 +293,16 @@ public class CameraActivity extends AppCompatActivity {
                     all = other;
                 }
                 final List<PtpClient.PtpObject> result = all;
-                final Set<String> saved = findSavedFileNames();
+                final Map<String, SavedFileRef> saved = findSavedFileRefs();
                 main.post(() -> {
                     loadingFiles = false;
                     filesLoaded = true;
                     files.clear();
                     files.addAll(result);
                     savedFileNames.clear();
-                    savedFileNames.addAll(saved);
+                    savedFileRefs.clear();
+                    savedFileRefs.putAll(saved);
+                    savedFileNames.addAll(saved.keySet());
                     for (PtpClient.PtpObject file : result) {
                         DownloadState state = downloadStates.get(file.handle);
                         if (state == null) {
@@ -315,6 +342,18 @@ public class CameraActivity extends AppCompatActivity {
     }
 
     private void onFileClicked(PtpClient.PtpObject file) {
+        if (file == null) return;
+        DownloadState state = downloadStates.get(file.handle);
+        String fileName = chooseFileName(file);
+        if (state != null && state.state == DL_SAVED && isImageName(file.name)) {
+            SavedFileRef ref = savedFileRefs.get(fileName);
+            if (ref != null) {
+                PanoViewerActivity.start(this, file.name, ref.file, ref.uri);
+                return;
+            }
+            statusView.setText("Локальная копия не найдена; нажмите «Обновить»");
+            return;
+        }
         enqueueDownload(file);
     }
 
@@ -406,6 +445,7 @@ public class CameraActivity extends AppCompatActivity {
                 };
                 long written = session.downloadObject(file.handle, sink.out, progress);
                 finishDownloadSink(sink);
+                final SavedFileRef downloadedRef = SavedFileRef.fromSink(fileName, sink);
                 final String savedPath = sink.displayPath;
                 final long size = written;
                 main.post(() -> {
@@ -416,6 +456,10 @@ public class CameraActivity extends AppCompatActivity {
                         state.error = null;
                     }
                     savedFileNames.add(fileName);
+                    if (downloadedRef != null) {
+                        savedFileRefs.put(fileName, downloadedRef);
+                        thumbCache.remove(downloadedRef.cacheKey());
+                    }
                     if (filesMode && !captureActive) {
                         statusView.setText("Скачано: " + savedPath);
                         hintView.setText("Файл: " + savedPath + "  (" + size + " байт)");
@@ -465,6 +509,38 @@ public class CameraActivity extends AppCompatActivity {
         File file;
         String displayPath;
         boolean mediaStorePending;
+        boolean treeDocument;
+    }
+
+    private static final class SavedFileRef {
+        final String name;
+        final File file;
+        final Uri uri;
+        final boolean treeDocument;
+
+        SavedFileRef(String name, File file, Uri uri, boolean treeDocument) {
+            this.name = name;
+            this.file = file;
+            this.uri = uri;
+            this.treeDocument = treeDocument;
+        }
+
+        static SavedFileRef fromSink(String name, DownloadSink sink) {
+            if (sink == null) return null;
+            if (sink.file != null) {
+                return new SavedFileRef(name, sink.file, null, false);
+            }
+            if (sink.uri != null) {
+                return new SavedFileRef(name, null, sink.uri, sink.treeDocument);
+            }
+            return null;
+        }
+
+        String cacheKey() {
+            if (file != null) return "file:" + file.getAbsolutePath();
+            if (uri != null) return "uri:" + uri;
+            return "name:" + name;
+        }
     }
 
     private DownloadSink openDownloadSink(String fileName) throws IOException {
@@ -558,9 +634,10 @@ public class CameraActivity extends AppCompatActivity {
             if (document == null) throw new IOException("createDocument failed");
             OutputStream out = getContentResolver().openOutputStream(document);
             if (out == null) throw new IOException("openOutputStream failed");
-            DownloadSink sink = new DownloadSink();
-            sink.uri = document;
-            sink.out = out;
+        DownloadSink sink = new DownloadSink();
+        sink.uri = document;
+        sink.treeDocument = true;
+        sink.out = out;
             sink.displayPath = location.display + "/" + fileName;
             return sink;
         } catch (Exception e) {
@@ -2342,6 +2419,382 @@ public class CameraActivity extends AppCompatActivity {
         return result;
     }
 
+    private Map<String, SavedFileRef> findSavedFileRefs() {
+        Map<String, List<SavedFileRef>> all = new LinkedHashMap<>();
+        scanSavedFileRefs(all);
+        Map<String, SavedFileRef> primary = new LinkedHashMap<>();
+        for (Map.Entry<String, List<SavedFileRef>> entry : all.entrySet()) {
+            if (!entry.getValue().isEmpty()) primary.put(entry.getKey(), entry.getValue().get(0));
+        }
+        return primary;
+    }
+
+    // DEMO-LOCAL-TEST: temporary local-only file list for UI verification.
+    private void loadDemoLocalFiles() {
+        connected = false;
+        statusView.setText("Демо: чтение локальных файлов...");
+        hintView.setText("Демо-режим: только файлы, уже сохранённые на устройстве");
+        executor.execute(() -> {
+            final Map<String, SavedFileRef> refs = findSavedFileRefs();
+            final List<String> names = new ArrayList<>(refs.keySet());
+            names.sort(String::compareTo);
+            final List<PtpClient.PtpObject> objects = new ArrayList<>();
+            int handle = 0x1000;
+            for (String name : names) {
+                SavedFileRef ref = refs.get(name);
+                long size = ref != null && ref.file != null ? ref.file.length() : 0;
+                objects.add(new PtpClient.PtpObject(handle++, 0, 0x3801, size, name));
+            }
+            main.post(() -> {
+                files.clear();
+                files.addAll(objects);
+                savedFileRefs.clear();
+                savedFileRefs.putAll(refs);
+                savedFileNames.clear();
+                savedFileNames.addAll(refs.keySet());
+                downloadStates.clear();
+                for (PtpClient.PtpObject file : files) {
+                    DownloadState state = new DownloadState();
+                    state.state = DL_SAVED;
+                    state.progress = 100;
+                    downloadStates.put(file.handle, state);
+                }
+                filesLoaded = true;
+                filesMode = true;
+                renderFilesRows();
+                statusView.setText("Демо локальных файлов: " + files.size());
+            });
+        });
+    }
+
+    private List<SavedFileRef> findAllSavedFileRefs(String fileName) {
+        Map<String, List<SavedFileRef>> all = new LinkedHashMap<>();
+        scanSavedFileRefs(all);
+        List<SavedFileRef> refs = all.get(fileName);
+        return refs == null ? new ArrayList<>() : new ArrayList<>(refs);
+    }
+
+    private void scanSavedFileRefs(Map<String, List<SavedFileRef>> out) {
+        try {
+            if (currentSaveLocation != null && currentSaveLocation.isTree()) {
+                addLocationSavedRefs(currentSaveLocation, out);
+            }
+        } catch (Throwable t) {
+            Log.d("MySnapBridge", "scan current tree refs: " + t);
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            addMediaStoreSavedRefs(out);
+        }
+        try {
+            if (currentSaveLocation != null && !currentSaveLocation.isTree()) {
+                addLocationSavedRefs(currentSaveLocation, out);
+            }
+            if (defaultSaveLocation != null
+                    && !SaveLocationStore.sameLocation(currentSaveLocation, defaultSaveLocation)) {
+                addLocationSavedRefs(defaultSaveLocation, out);
+            }
+        } catch (Throwable t) {
+            Log.d("MySnapBridge", "scan custom refs: " + t);
+        }
+        try {
+            File appDir = new File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                    "SnapBridge360");
+            addDirectorySavedRefs(appDir, out);
+        } catch (Throwable t) {
+            Log.d("MySnapBridge", "scan app refs: " + t);
+        }
+        try {
+            File publicDir = new File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "SnapBridge360");
+            addDirectorySavedRefs(publicDir, out);
+        } catch (Throwable t) {
+            Log.d("MySnapBridge", "scan public refs: " + t);
+        }
+    }
+
+    private void addLocationSavedRefs(SaveLocationStore.Location location,
+                                      Map<String, List<SavedFileRef>> out) {
+        if (location == null) return;
+        if (location.isTree()) {
+            try {
+                String parentId = DocumentsContract.getTreeDocumentId(location.uri);
+                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                        location.uri, parentId);
+                try (Cursor cursor = getContentResolver().query(children,
+                        new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                DocumentsContract.Document.COLUMN_MIME_TYPE},
+                        null, null, null)) {
+                    if (cursor == null) return;
+                    while (cursor.moveToNext()) {
+                        String name = cursor.getString(1);
+                        String mime = cursor.getString(2);
+                        if (name == null || DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                            continue;
+                        }
+                        String documentId = cursor.getString(0);
+                        if (documentId == null) continue;
+                        Uri document = DocumentsContract.buildDocumentUriUsingTree(
+                                location.uri, documentId);
+                        addSavedRef(out, new SavedFileRef(name, null, document, true));
+                    }
+                }
+            } catch (Throwable t) {
+                Log.d("MySnapBridge", "query SAF refs: " + t);
+            }
+            return;
+        }
+        if (location.path == null) return;
+        addDirectorySavedRefs(new File(location.path), out);
+    }
+
+    private void addDirectorySavedRefs(File dir, Map<String, List<SavedFileRef>> out) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.isFile()) {
+                addSavedRef(out, new SavedFileRef(child.getName(), child, null, false));
+            }
+        }
+    }
+
+    private void addMediaStoreSavedRefs(Map<String, List<SavedFileRef>> out) {
+        if (Build.VERSION.SDK_INT < 29) return;
+        try (Cursor cursor = getContentResolver().query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                new String[]{MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME},
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?",
+                new String[]{"Download/SnapBridge360%"},
+                null)) {
+            if (cursor == null) return;
+            while (cursor.moveToNext()) {
+                String name = cursor.getString(1);
+                long id = cursor.getLong(0);
+                if (name == null) continue;
+                Uri uri = ContentUris.withAppendedId(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, id);
+                addSavedRef(out, new SavedFileRef(name, null, uri, false));
+            }
+        } catch (Throwable t) {
+            Log.d("MySnapBridge", "query MediaStore refs: " + t);
+        }
+    }
+
+    private static void addSavedRef(Map<String, List<SavedFileRef>> out, SavedFileRef ref) {
+        List<SavedFileRef> list = out.computeIfAbsent(ref.name, key -> new ArrayList<>());
+        for (SavedFileRef existing : list) {
+            if (existing.cacheKey().equals(ref.cacheKey())) return;
+        }
+        list.add(ref);
+    }
+
+    private boolean deleteSavedRef(SavedFileRef ref) {
+        if (ref == null) return false;
+        try {
+            if (ref.file != null) {
+                return !ref.file.exists() || ref.file.delete();
+            }
+            if (ref.uri != null) {
+                if (ref.treeDocument) {
+                    try {
+                        return DocumentsContract.deleteDocument(getContentResolver(), ref.uri);
+                    } catch (Throwable t) {
+                        return getContentResolver().delete(ref.uri, null, null) > 0;
+                    }
+                }
+                return getContentResolver().delete(ref.uri, null, null) > 0;
+            }
+        } catch (Throwable t) {
+            Log.d("MySnapBridge", "delete local ref: " + t);
+        }
+        return false;
+    }
+
+    private void confirmDeleteFile(PtpClient.PtpObject file) {
+        if (file == null) return;
+        if (formattingCard) {
+            statusView.setText("Идёт форматирование карты памяти...");
+            return;
+        }
+        DownloadState state = downloadStates.get(file.handle);
+        if (state != null && (state.state == DL_QUEUED || state.state == DL_DOWNLOADING)) {
+            statusView.setText("Файл ещё скачивается; дождитесь завершения");
+            return;
+        }
+        boolean canCamera = connected;
+        boolean canDevice = hasLocalCopy(file);
+        if (!canCamera && !canDevice) {
+            statusView.setText("Нет доступных копий для удаления");
+            return;
+        }
+        List<String> labels = new ArrayList<>();
+        List<Integer> actions = new ArrayList<>();
+        if (canCamera) {
+            labels.add("Удалить с карты камеры");
+            actions.add(DELETE_CAMERA);
+        }
+        if (canDevice) {
+            labels.add("Удалить с устройства Android");
+            actions.add(DELETE_DEVICE);
+        }
+        if (canCamera && canDevice) {
+            labels.add("Удалить с карты и с устройства Android");
+            actions.add(DELETE_BOTH);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить " + file.name)
+                .setItems(labels.toArray(new String[0]), (dialog, which) ->
+                        confirmDeleteAction(file, actions.get(which)))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private boolean hasLocalCopy(PtpClient.PtpObject file) {
+        if (file == null) return false;
+        DownloadState state = downloadStates.get(file.handle);
+        if (state != null && state.state == DL_SAVED) return true;
+        return savedFileRefs.containsKey(chooseFileName(file));
+    }
+
+    private void confirmDeleteAction(PtpClient.PtpObject file, int action) {
+        String target;
+        if (action == DELETE_CAMERA) target = "с карты памяти камеры";
+        else if (action == DELETE_DEVICE) target = "с устройства Android";
+        else target = "с карты памяти камеры и с устройства Android";
+        new AlertDialog.Builder(this)
+                .setTitle("Подтвердите удаление")
+                .setMessage("Файл " + file.name + " будет удалён " + target
+                        + ".\n\nЭто действие нельзя отменить.")
+                .setPositiveButton("Удалить", (dialog, which) ->
+                        performDeleteAction(file, action))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void performDeleteAction(PtpClient.PtpObject file, int action) {
+        if ((action == DELETE_CAMERA || action == DELETE_BOTH) && !connected) {
+            statusView.setText("PTP не подключён");
+            return;
+        }
+        if ((action == DELETE_DEVICE || action == DELETE_BOTH) && !hasLocalCopy(file)) {
+            statusView.setText("Локальная копия не найдена");
+            return;
+        }
+        if (action == DELETE_DEVICE) {
+            deleteLocalFile(file, chooseFileName(file));
+        } else {
+            deleteCameraFile(file, action == DELETE_BOTH);
+        }
+    }
+
+    private void deleteCameraFile(PtpClient.PtpObject file, boolean thenLocal) {
+        if (!connected) {
+            statusView.setText("PTP не подключён");
+            return;
+        }
+        DownloadState state = downloadStates.get(file.handle);
+        if (state != null && (state.state == DL_QUEUED || state.state == DL_DOWNLOADING)) {
+            statusView.setText("Файл ещё скачивается; дождитесь завершения");
+            return;
+        }
+        final String fileName = chooseFileName(file);
+        statusView.setText("Удаление с карты камеры: " + file.name + "...");
+        executor.execute(() -> {
+            Throwable error = null;
+            try {
+                session.deleteObject(file.handle);
+            } catch (Throwable t) {
+                error = t;
+            }
+            final Throwable failure = error;
+            main.post(() -> {
+                if (failure != null) {
+                    statusView.setText("Ошибка удаления с карты: "
+                            + ptpErrorText(failure));
+                    hintView.setText(String.valueOf(failure));
+                    return;
+                }
+                files.remove(file);
+                downloadStates.remove(file.handle);
+                if (thenLocal) {
+                    deleteLocalFile(file, fileName);
+                } else {
+                    statusView.setText("Удалено с карты камеры: " + file.name);
+                    if (filesMode && !captureActive) renderFilesRows();
+                }
+            });
+        });
+    }
+
+    private void deleteLocalFile(PtpClient.PtpObject file, String fileName) {
+        if (fileName == null || fileName.isEmpty()) return;
+        statusView.setText("Удаление с устройства Android: " + fileName + "...");
+        Thread thread = new Thread(() -> {
+            List<SavedFileRef> refs = findAllSavedFileRefs(fileName);
+            List<String> deletedPaths = new ArrayList<>();
+            int failed = 0;
+            for (SavedFileRef ref : refs) {
+                if (ref.file != null) {
+                    if (ref.file.exists() && !deleteSavedRef(ref)) {
+                        failed++;
+                    } else if (!ref.file.exists()) {
+                        deletedPaths.add(ref.file.getAbsolutePath());
+                    } else {
+                        deletedPaths.add(ref.file.getAbsolutePath());
+                    }
+                } else if (!deleteSavedRef(ref)) {
+                    failed++;
+                }
+                thumbCache.remove(ref.cacheKey());
+            }
+            List<SavedFileRef> remaining = findAllSavedFileRefs(fileName);
+            final SavedFileRef primary = remaining.isEmpty() ? null : remaining.get(0);
+            final int failures = failed;
+            final String[] paths = deletedPaths.toArray(new String[0]);
+            main.post(() -> {
+                if (paths.length > 0) {
+                    try {
+                        MediaScannerConnection.scanFile(CameraActivity.this, paths, null, null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (primary == null) {
+                    savedFileRefs.remove(fileName);
+                    savedFileNames.remove(fileName);
+                    DownloadState state = file == null ? null : downloadStates.get(file.handle);
+                    if (state != null) {
+                        state.state = DL_NONE;
+                        state.progress = 0;
+                        state.error = null;
+                    }
+                    thumbCache.remove(fileName);
+                } else {
+                    savedFileRefs.put(fileName, primary);
+                    savedFileNames.add(fileName);
+                    DownloadState state = file == null ? null : downloadStates.get(file.handle);
+                    if (state != null) {
+                        state.state = DL_SAVED;
+                        state.progress = 100;
+                        state.error = null;
+                    }
+                }
+                if (filesMode && !captureActive) renderFilesRows();
+                if (primary == null) {
+                    statusView.setText(failures == 0
+                            ? "Удалено с устройства Android: " + fileName
+                            : "Удаление с устройства завершено с ошибками: " + fileName);
+                } else {
+                    statusView.setText("Не удалось удалить все копии: " + fileName
+                            + " (ошибок " + failures + ")");
+                }
+            });
+        }, "delete-local-photo");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
     private void addLocationFileNames(SaveLocationStore.Location location,
                                       Set<String> out) {
         if (location == null) return;
@@ -2382,6 +2835,58 @@ public class CameraActivity extends AppCompatActivity {
         for (String name : names) {
             if (new File(dir, name).isFile()) out.add(name);
         }
+    }
+
+    private Bitmap decodeThumbnail(SavedFileRef ref) {
+        if (ref == null) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 8;
+        options.inPreferredConfig = Bitmap.Config.RGB_565;
+        try {
+            if (ref.file != null) {
+                return BitmapFactory.decodeFile(ref.file.getAbsolutePath(), options);
+            }
+            if (ref.uri != null) {
+                try (InputStream in = getContentResolver().openInputStream(ref.uri)) {
+                    if (in == null) return null;
+                    return BitmapFactory.decodeStream(in, null, options);
+                }
+            }
+        } catch (Throwable t) {
+            Log.d("MySnapBridge", "decode thumbnail " + ref.name + ": " + t);
+        }
+        return null;
+    }
+
+    private void loadThumbnail(SavedFileRef ref, ImageView target) {
+        if (ref == null || target == null) return;
+        String key = ref.cacheKey();
+        target.setTag(key);
+        Bitmap cached = thumbCache.get(key);
+        if (cached != null) {
+            target.setImageBitmap(cached);
+            return;
+        }
+        target.setImageResource(android.R.drawable.ic_menu_gallery);
+        boolean start;
+        synchronized (thumbLoading) {
+            start = thumbLoading.add(key);
+        }
+        if (!start) return;
+        Thread thread = new Thread(() -> {
+            Bitmap bitmap = decodeThumbnail(ref);
+            synchronized (thumbLoading) {
+                thumbLoading.remove(key);
+            }
+            if (bitmap != null) thumbCache.put(key, bitmap);
+            main.post(() -> {
+                if (key.equals(target.getTag()) && bitmap != null) {
+                    target.setImageBitmap(bitmap);
+                }
+            });
+        }, "photo-thumbnail");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     // ------------------------------------------------------------------ helpers
@@ -2467,6 +2972,8 @@ public class CameraActivity extends AppCompatActivity {
             ((TextView) view.findViewById(R.id.rowTitle)).setText(row.title);
             ((TextView) view.findViewById(R.id.rowSubtitle)).setText(row.subtitle);
             Button download = view.findViewById(R.id.rowDownload);
+            ImageView thumb = view.findViewById(R.id.rowThumb);
+            ImageButton delete = view.findViewById(R.id.rowDelete);
             TextView stateLine = view.findViewById(R.id.rowState);
             ProgressBar progressBar = view.findViewById(R.id.rowProgress);
             if (row.payload instanceof PtpClient.PtpObject) {
@@ -2479,10 +2986,29 @@ public class CameraActivity extends AppCompatActivity {
                 progressBar.setVisibility(View.VISIBLE);
                 download.setOnClickListener(v -> enqueueDownload(file));
                 download.setEnabled(downloadState != DL_QUEUED && downloadState != DL_DOWNLOADING);
+                delete.setVisibility(View.VISIBLE);
+                delete.setOnClickListener(v -> confirmDeleteFile(file));
+                String fileName = chooseFileName(file);
+                if (downloadState == DL_SAVED && isImageName(file.name)) {
+                    SavedFileRef ref = savedFileRefs.get(fileName);
+                    if (ref != null) {
+                        thumb.setVisibility(View.VISIBLE);
+                        loadThumbnail(ref, thumb);
+                    } else {
+                        thumb.setVisibility(View.GONE);
+                        thumb.setTag(null);
+                        thumb.setImageDrawable(null);
+                    }
+                } else {
+                    thumb.setVisibility(View.GONE);
+                    thumb.setTag(null);
+                    thumb.setImageDrawable(null);
+                }
                 String stateText;
                 int color = 0xFFC62828;
                 if (downloadState == DL_SAVED) {
-                    stateText = "Скачано";
+                    stateText = isImageName(file.name)
+                            ? "Скачано · нажмите для панорамы" : "Скачано";
                     color = 0xFF2E7D32;
                     progress = 100;
                 } else if (downloadState == DL_DOWNLOADING) {
@@ -2499,6 +3025,11 @@ public class CameraActivity extends AppCompatActivity {
                 progressBar.setProgress(Math.max(0, Math.min(100, progress)));
             } else {
                 download.setVisibility(View.GONE);
+                thumb.setVisibility(View.GONE);
+                thumb.setTag(null);
+                thumb.setImageDrawable(null);
+                delete.setVisibility(View.GONE);
+                delete.setOnClickListener(null);
                 stateLine.setVisibility(View.GONE);
                 progressBar.setVisibility(View.GONE);
                 download.setOnClickListener(null);
@@ -2513,6 +3044,12 @@ public class CameraActivity extends AppCompatActivity {
                 || lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".avi")
                 || lower.endsWith(".mrv") || lower.endsWith(".tif") || lower.endsWith(".tiff")
                 || lower.endsWith(".png");
+    }
+
+    private static boolean isImageName(String name) {
+        String lower = name == null ? "" : name.toLowerCase(Locale.US);
+        return lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".png") || lower.endsWith(".webp");
     }
 
     private static String typeLabel(String name) {

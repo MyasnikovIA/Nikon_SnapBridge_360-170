@@ -46,7 +46,7 @@ public final class PtpClient {
         public final long size;
         public final String name;
 
-        PtpObject(int handle, int storageId, int format, long size, String name) {
+        public PtpObject(int handle, int storageId, int format, long size, String name) {
             this.handle = handle;
             this.storageId = storageId;
             this.format = format;
@@ -90,6 +90,7 @@ public final class PtpClient {
     private static final int CMD_CLOSE_SESSION = 0x1003;
     private static final int CMD_GET_STORAGE_IDS = 0x1004;
     private static final int CMD_FORMAT_STORE = 0x100F;
+    private static final int CMD_DELETE_OBJECT = 0x100B;
     private static final int CMD_GET_OBJECT_HANDLES = 0x1007;
     private static final int CMD_GET_OBJECT_INFO = 0x1008;
     private static final int CMD_GET_OBJECT = 0x1009;
@@ -524,6 +525,19 @@ public final class PtpClient {
             throw new IOException(String.format("FormatStore 0x%04X", response.code));
         }
         log("FormatStore OK");
+    }
+
+    /**
+     * Deletes one object from the camera card. Nikon's PTP implementation returns
+     * a small data-in payload for DeleteObject, which execute() drains as usual.
+     */
+    public synchronized void deleteObject(int handle) throws IOException {
+        requireConnected();
+        Response response = execute(CMD_DELETE_OBJECT, new int[]{handle}, 1);
+        if (response.code != 0x2001) {
+            throw new IOException(String.format("DeleteObject 0x%04X", response.code));
+        }
+        log("DeleteObject handle=0x" + Integer.toHexString(handle) + " -> 0x2001");
     }
 
     /** Switch the camera between normal camera mode (0) and remote-shooting host mode (1). */

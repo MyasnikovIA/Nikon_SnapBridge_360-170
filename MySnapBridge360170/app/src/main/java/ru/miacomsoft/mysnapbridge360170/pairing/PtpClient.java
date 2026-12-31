@@ -46,7 +46,7 @@ public final class PtpClient {
         public final long size;
         public final String name;
 
-        public PtpObject(int handle, int storageId, int format, long size, String name) {
+        PtpObject(int handle, int storageId, int format, long size, String name) {
             this.handle = handle;
             this.storageId = storageId;
             this.format = format;

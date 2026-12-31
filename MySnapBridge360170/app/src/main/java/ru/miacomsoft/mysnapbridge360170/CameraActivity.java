@@ -218,11 +218,6 @@ public class CameraActivity extends AppCompatActivity {
         });
 
         buildSettingSpecs();
-        // DEMO-LOCAL-TEST: temporary entry point for UI verification without PTP.
-        if (getIntent().getBooleanExtra("demo_local", false)) {
-            loadDemoLocalFiles();
-            return;
-        }
         host = getIntent().getStringExtra(EXTRA_HOST);
         if (host == null || host.trim().isEmpty()) {
             statusView.setText("Нет адреса камеры. Сопрягите камеру снова.");
@@ -2427,44 +2422,6 @@ public class CameraActivity extends AppCompatActivity {
             if (!entry.getValue().isEmpty()) primary.put(entry.getKey(), entry.getValue().get(0));
         }
         return primary;
-    }
-
-    // DEMO-LOCAL-TEST: temporary local-only file list for UI verification.
-    private void loadDemoLocalFiles() {
-        connected = false;
-        statusView.setText("Демо: чтение локальных файлов...");
-        hintView.setText("Демо-режим: только файлы, уже сохранённые на устройстве");
-        executor.execute(() -> {
-            final Map<String, SavedFileRef> refs = findSavedFileRefs();
-            final List<String> names = new ArrayList<>(refs.keySet());
-            names.sort(String::compareTo);
-            final List<PtpClient.PtpObject> objects = new ArrayList<>();
-            int handle = 0x1000;
-            for (String name : names) {
-                SavedFileRef ref = refs.get(name);
-                long size = ref != null && ref.file != null ? ref.file.length() : 0;
-                objects.add(new PtpClient.PtpObject(handle++, 0, 0x3801, size, name));
-            }
-            main.post(() -> {
-                files.clear();
-                files.addAll(objects);
-                savedFileRefs.clear();
-                savedFileRefs.putAll(refs);
-                savedFileNames.clear();
-                savedFileNames.addAll(refs.keySet());
-                downloadStates.clear();
-                for (PtpClient.PtpObject file : files) {
-                    DownloadState state = new DownloadState();
-                    state.state = DL_SAVED;
-                    state.progress = 100;
-                    downloadStates.put(file.handle, state);
-                }
-                filesLoaded = true;
-                filesMode = true;
-                renderFilesRows();
-                statusView.setText("Демо локальных файлов: " + files.size());
-            });
-        });
     }
 
     private List<SavedFileRef> findAllSavedFileRefs(String fileName) {

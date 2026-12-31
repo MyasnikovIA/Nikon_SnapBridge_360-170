@@ -102,6 +102,7 @@ public final class PairingManager {
 
     private static final String TAG = "MySnapBridge";
     private static final UUID LSS_SERVICE = UUID.fromString("0000DE01-3DD4-4255-8D62-6DC7B9BD5561");
+    private static final UUID LSS_ADV_SERVICE = UUID.fromString("0000DE00-3DD4-4255-8D62-6DC7B9BD5561");
     private static final UUID AUTH_CHAR = UUID.fromString("00002000-3DD4-4255-8D62-6DC7B9BD5561");
     private static final UUID POWER_CHAR = UUID.fromString("00002001-3DD4-4255-8D62-6DC7B9BD5561");
     private static final UUID CLIENT_NAME_CHAR = UUID.fromString("00002002-3DD4-4255-8D62-6DC7B9BD5561");
@@ -282,16 +283,20 @@ public final class PairingManager {
             }
             camerasByName.clear();
             postCameras();
-            ScanFilter filter = new ScanFilter.Builder()
+            ScanFilter filterLss = new ScanFilter.Builder()
                     .setServiceUuid(new ParcelUuid(LSS_SERVICE))
+                    .build();
+            // Normal standby uses DE00; initial pairing uses DE01. Accept both.
+            ScanFilter filterAdv = new ScanFilter.Builder()
+                    .setServiceUuid(new ParcelUuid(LSS_ADV_SERVICE))
                     .build();
             ScanSettings settings = new ScanSettings.Builder()
                     .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                     .build();
-            scanner.startScan(Collections.singletonList(filter), settings, scanCallback);
+            scanner.startScan(java.util.Arrays.asList(filterLss, filterAdv), settings, scanCallback);
             scanning = true;
             status("Scanning for KeyMission (BLE)...");
-            log("BLE scan started, service=" + LSS_SERVICE);
+            log("BLE scan started, services=" + LSS_SERVICE + "," + LSS_ADV_SERVICE);
             main.removeCallbacks(stopScanTask);
             main.postDelayed(stopScanTask, 20_000);
         } catch (SecurityException e) {
@@ -534,6 +539,9 @@ public final class PairingManager {
                 return;
             }
             BluetoothGattService service = g.getService(LSS_SERVICE);
+            if (service == null) {
+                service = g.getService(LSS_ADV_SERVICE);
+            }
             if (service == null) {
                 failAuth("LSS service not found");
                 return;

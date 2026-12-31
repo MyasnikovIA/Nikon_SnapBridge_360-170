@@ -35,6 +35,7 @@ import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.net.wifi.WifiNetworkSpecifier;
 import android.net.DhcpInfo;
+import android.widget.Toast;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -250,9 +251,15 @@ public final class PairingManager {
                 return;
             }
             boolean isNew = !camerasByName.containsKey(name);
-            camerasByName.put(name, new CameraDevice(device, name, result.getRssi()));
+            // The camera was discovered and is used over BLE. Android 12+/14 can report
+            // DEVICE_TYPE_DUAL or UNKNOWN from BluetoothDevice.getType() for an LE-only
+            // KeyMission. Treat every BLE-discovered camera as LE so the flow always
+            // continues to LSS/Wi-Fi configuration instead of a useless classic bond.
+            camerasByName.put(name,
+                    new CameraDevice(device, name, result.getRssi(), BluetoothDevice.DEVICE_TYPE_LE));
             if (isNew) {
-                log("BLE found: " + name + " [" + device.getAddress() + "] RSSI " + result.getRssi());
+                log("BLE found: " + name + " [" + device.getAddress() + "] RSSI "
+                        + result.getRssi() + " (transport=LE)");
                 postCameras();
             }
         }
@@ -1003,7 +1010,15 @@ public final class PairingManager {
                 .apply();
         log("Wi-Fi config: ssid=" + cameraWifiSsid + " passwordLength=" + cameraWifiPassword.length()
                 + " securityType=" + securityType + " secure=" + secure);
-        connectToCameraWifi();
+        // Config reading finished. Stop the 30 s BLE/config guard before the
+        // Wi-Fi stage; on Android 10+ that stage includes a user-confirmation
+        // dialog and can take longer. Request the network on the main thread so
+        // the system dialog/callback is tied to the visible Activity.
+        if (authTimeoutTask != null) {
+            main.removeCallbacks(authTimeoutTask);
+            authTimeoutTask = null;
+        }
+        main.post(this::connectToCameraWifi);
     }
 
     private void retryConfigRead(String why) {
@@ -1019,6 +1034,14 @@ public final class PairingManager {
 
     private void connectToCameraWifi() {
         if (pairingEnded) return;
+        // The BLE authentication/config-read guard must not cut off the Wi-Fi
+        // stage. On Android 10+ WifiNetworkSpecifier requires the user to
+        // approve a system dialog, which can legitimately take longer than the
+        // 30 s BLE config guard.
+        if (authTimeoutTask != null) {
+            main.removeCallbacks(authTimeoutTask);
+            authTimeoutTask = null;
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             connectModernWifi();
             return;
@@ -1115,6 +1138,18 @@ public final class PairingManager {
             failStage("Wi-Fi", "ConnectivityManager is unavailable");
             return;
         }
+        if (wifiManager != null) {
+            try {
+                if (!wifiManager.isWifiEnabled()) {
+                    log("Wi-Fi is OFF at modern Wi-Fi stage");
+                    status("Wi-Fi выключен; включите его и повторите подключение");
+                    failStage("Wi-Fi", "Wi-Fi is OFF; enable Wi-Fi on the phone and retry");
+                    return;
+                }
+            } catch (Throwable t) {
+                log("Wi-Fi state check failed: " + t);
+            }
+        }
         releaseCameraNetwork();
         usingModernWifi = true;
         try {
@@ -1154,9 +1189,15 @@ public final class PairingManager {
                     });
                 }
             };
-            status("Requesting camera Wi-Fi; approve the system dialog...");
+            status("Запрос Wi-Fi камеры; подтвердите системный диалог...");
             log("requestNetwork ssid=" + cameraWifiSsid);
-            connectivityManager.requestNetwork(request, cameraNetworkCallback, 60000);
+            try {
+                Toast.makeText(context,
+                        "Подтвердите подключение к Wi-Fi " + cameraWifiSsid,
+                        Toast.LENGTH_LONG).show();
+            } catch (Throwable ignored) {
+            }
+            connectivityManager.requestNetwork(request, cameraNetworkCallback, 120000);
         } catch (SecurityException e) {
             failStage("Wi-Fi", "requestNetwork permission error: " + e);
         } catch (IllegalArgumentException e) {

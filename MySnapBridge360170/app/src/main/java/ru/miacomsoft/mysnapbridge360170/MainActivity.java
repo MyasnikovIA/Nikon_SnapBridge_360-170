@@ -1,6 +1,7 @@
 package ru.miacomsoft.mysnapbridge360170;
 
 import android.Manifest;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -12,6 +13,7 @@ import android.nfc.NdefRecord;
 import android.nfc.NfcAdapter;
 import android.nfc.Tag;
 import android.nfc.tech.Ndef;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Parcelable;
@@ -82,6 +84,7 @@ public class MainActivity extends AppCompatActivity {
     private String autoConnectCameraName;
     private boolean autoConnectFallbackWifi;
     private boolean pendingReconnect;
+    private boolean wifiPromptShowing;
     private final Runnable nfcScanTimeout = () -> {
         if (!autoConnectAfterNfc) return;
         autoConnectAfterNfc = false;
@@ -276,6 +279,42 @@ public class MainActivity extends AppCompatActivity {
         return new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
     }
 
+    private boolean ensureWifiEnabledForModernAndroid() {
+        if (Build.VERSION.SDK_INT < 29) return true;
+        WifiManager wifi = (WifiManager) getApplicationContext()
+                .getSystemService(Context.WIFI_SERVICE);
+        if (wifi == null) return true;
+        try {
+            if (wifi.isWifiEnabled()) return true;
+        } catch (Throwable t) {
+            appendLog("Wi-Fi state check failed: " + t);
+            return true;
+        }
+        appendLog("Wi-Fi is OFF; waiting for user to enable it");
+        statusView.setText("Включите Wi-Fi на телефоне для подключения к камере");
+        if (!wifiPromptShowing) {
+            wifiPromptShowing = true;
+            new AlertDialog.Builder(this)
+                    .setTitle("Wi-Fi выключен")
+                    .setMessage("Для подключения к камере включите Wi-Fi на телефоне. "
+                            + "На Android 10+ приложение не может включить Wi-Fi само.")
+                    .setPositiveButton("Открыть Wi-Fi", (dialog, which) -> {
+                        try {
+                            startActivity(new Intent(Settings.Panel.ACTION_WIFI));
+                        } catch (Throwable t) {
+                            try {
+                                startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    })
+                    .setNegativeButton("Отмена", null)
+                    .setOnDismissListener(dialog -> wifiPromptShowing = false)
+                    .show();
+        }
+        return false;
+    }
+
     private boolean hasPermissions() {
         for (String permission : requiredPermissions()) {
             if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
@@ -290,6 +329,7 @@ public class MainActivity extends AppCompatActivity {
             requestPermissions(requiredPermissions(), REQ_PERMS);
             return;
         }
+        if (!ensureWifiEnabledForModernAndroid()) return;
         BluetoothAdapter adapter = pairing.getAdapter();
         if (adapter == null) {
             statusView.setText("Bluetooth adapter is not available");
@@ -569,6 +609,7 @@ public class MainActivity extends AppCompatActivity {
             requestPermissions(requiredPermissions(), REQ_PERMS);
             return;
         }
+        if (!ensureWifiEnabledForModernAndroid()) return;
         BluetoothAdapter adapter = pairing.getAdapter();
         if (savedName != null && !savedName.isEmpty() && adapter != null) {
             try {
@@ -600,6 +641,7 @@ public class MainActivity extends AppCompatActivity {
             statusView.setText("Камера не найдена. Включите камеру и повторите.");
             return;
         }
+        if (!ensureWifiEnabledForModernAndroid()) return;
         appendLog("Reconnect: Wi-Fi к сохранённой камере...");
         statusView.setText("Переподключение к сохранённой камере по Wi-Fi...");
         if (!pairing.reconnectSavedCamera()) {

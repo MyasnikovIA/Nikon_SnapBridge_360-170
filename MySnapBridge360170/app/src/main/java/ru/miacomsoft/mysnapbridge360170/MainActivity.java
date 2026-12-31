@@ -698,11 +698,17 @@ public class MainActivity extends AppCompatActivity {
         long startedAt = System.currentTimeMillis();
         String logcatStart = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
                 .format(new Date(startedAt));
+        String appVersion = "?";
+        try {
+            appVersion = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {
+        }
         String header = "=== DEBUG START "
                 + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
                 .format(new Date(startedAt)) + " ===\n"
                 + "Device: " + Build.MANUFACTURER + " " + Build.MODEL
-                + ", Android " + Build.VERSION.RELEASE + "\n";
+                + ", Android " + Build.VERSION.RELEASE + "\n"
+                + "App: MySnapBridge 360 " + appVersion + "\n";
         synchronized (debugLock) {
             debugText.setLength(0);
             debugText.append(header);

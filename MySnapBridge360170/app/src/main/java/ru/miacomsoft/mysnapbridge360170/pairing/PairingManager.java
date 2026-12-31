@@ -142,6 +142,7 @@ public final class PairingManager {
     private boolean establishmentPreWifiPhase;
     private boolean establishmentSentBeforeWifi;
     private boolean expectBleDisconnect;
+    private int authSessionId;
     private boolean featureClientService;
     private boolean clientNameAttempted;
     private boolean connecting;
@@ -359,6 +360,7 @@ public final class PairingManager {
         bleAuthDone = false;
         pairingEnded = false;
         reconnectMode = false;
+        authSessionId++;
         establishmentPreWifiPhase = false;
         establishmentSentBeforeWifi = false;
         expectBleDisconnect = false;
@@ -460,6 +462,7 @@ public final class PairingManager {
         }
         pairingEnded = false;
         reconnectMode = true;
+        authSessionId++;
         establishmentPreWifiPhase = false;
         establishmentSentBeforeWifi = false;
         expectBleDisconnect = false;
@@ -694,22 +697,45 @@ public final class PairingManager {
     }
 
     private void writeAuth(byte stage, byte[] field1, byte[] field2) {
-        if (gatt == null || authChar == null) {
-            failAuth("GATT/auth characteristic is not ready");
-            return;
-        }
-        byte[] value = new byte[17];
-        value[0] = stage;
-        System.arraycopy(field1, 0, value, 1, 8);
-        System.arraycopy(field2, 0, value, 9, 8);
-        try {
-            authChar.setValue(value);
-            if (!gatt.writeCharacteristic(authChar)) {
-                failAuth("writeCharacteristic(stage " + stage + ") returned false");
+        scheduleAuthWrite(stage, field1.clone(), field2.clone(), 0, authSessionId);
+    }
+
+    private void scheduleAuthWrite(byte stage, byte[] field1, byte[] field2, int attempt,
+                                   int session) {
+        if (pairingEnded) return;
+        // Do not initiate a GATT write from inside an indication callback. The
+        // stack is still confirming the indication and may reject the write
+        // with "writeCharacteristic returned false". Retry a busy stack briefly.
+        main.postDelayed(() -> {
+            if (pairingEnded || session != authSessionId) return;
+            if (gatt == null || authChar == null) {
+                failAuth("GATT/auth characteristic is not ready");
+                return;
             }
-        } catch (SecurityException e) {
-            failAuth("writeCharacteristic permission error: " + e);
-        }
+            byte[] value = new byte[17];
+            value[0] = stage;
+            System.arraycopy(field1, 0, value, 1, 8);
+            System.arraycopy(field2, 0, value, 9, 8);
+            try {
+                authChar.setValue(value);
+                if (gatt.writeCharacteristic(authChar)) {
+                    if (attempt > 0) {
+                        log("auth stage " + stage + " write succeeded after retry " + attempt);
+                    }
+                    return;
+                }
+                if (attempt < 20) {
+                    if (attempt == 0 || attempt % 5 == 0) {
+                        log("auth stage " + stage + " GATT busy, retry " + (attempt + 1));
+                    }
+                    scheduleAuthWrite(stage, field1, field2, attempt + 1, session);
+                } else {
+                    failAuth("writeCharacteristic(stage " + stage + ") returned false after retries");
+                }
+            } catch (SecurityException e) {
+                failAuth("writeCharacteristic permission error: " + e);
+            }
+        }, attempt == 0 ? 80 : 150);
     }
 
     private void handleAuthNotification(byte[] value) {
